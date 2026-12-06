@@ -9,13 +9,13 @@ Memo program (Solscan-verifiable).
 The Perps Desk is a new module (`packages/perps/`) that extends TailScout from
 spot scouting to perpetual futures, as a read-only, paper-only agent:
 
-- **Market data** (`packages/perps/marketdata.mjs`): fetches Drift Protocol perp
-  market snapshots — mark price, oracle price, funding rate, open interest —
-  for SOL-PERP, BTC-PERP and ETH-PERP via `@drift-labs/sdk`, read-only over a
-  public Solana RPC with a throwaway, never-funded wallet.
+- **Market data** (`packages/perps/marketdata.mjs`): fetches **Phoenix Perps**
+  market snapshots — mark price, funding rate, open interest — for SOL, BTC
+  and ETH from Phoenix's public REST API
+  (`https://perp-api.phoenix.trade`, plain GET requests, no wallet, no keys).
 - **Signal engine** (`packages/perps/signals.mjs`): pure functions scoring each
   market 0–100 for a mean-reversion trade against funding/basis crowding, with
-  hard vetoes for stale snapshots, missing funding data and absurd basis.
+  hard vetoes for stale snapshots, missing funding/basis data and absurd basis.
 - **Risk engine** (`packages/perps/risk.mjs`): turns a signal into a paper
   position plan under hard caps — $10,000 paper equity, max 1% risk per plan,
   max 5x leverage, max 3 open plans, and a liquidation-price check that must
@@ -26,41 +26,47 @@ spot scouting to perpetual futures, as a read-only, paper-only agent:
 - **Devnet anchoring**: each plan decision hash is anchored on Solana devnet
   via the existing Memo-program anchor (`packages/solana/anchor.mjs`), giving
   Solscan-verifiable decision records, the same transparency story as spot.
+  Anchoring is best-effort: if the devnet faucet is unavailable, the cycle
+  still completes and the failure is recorded as `anchor_error`.
 
-### Data path
+### Data notes (Phoenix)
 
-The data path is **Drift devnet via the SDK, read-only**
-(`DRIFT_ENV` env var, default `devnet`, RPC `https://api.devnet.solana.com`).
+- Funding: Phoenix's funding-overview payload expresses the hourly rate as
+  fraction × 10000 (basis points); the desk normalizes it to a decimal
+  fraction per hour (cross-checked against `fundingAmountPerUnit / markPrice`
+  and the per-symbol rates endpoint).
+- Basis: Phoenix exposes no index/oracle price, so `basis_pct` is honestly
+  **mark vs orderbook mid** (the snapshot's `oracle_price` field carries the
+  book mid; `basis_reference: "orderbook_mid"`). If the orderbook is
+  unavailable, basis is null and the signal engine vetoes the market.
 
-**Honest status note:** Drift **mainnet** account decoding is currently
-blocked by the published SDK — `@drift-labs/sdk` 2.163.0-beta.13 crashes
-decoding current mainnet `PerpMarketAccount`s (Borsh error:
-`Cannot read properties of null (reading 'property')`). As of this build the
-same decode crash was also observed on devnet during subscription, so live
-snapshot values could not yet be captured; the signal, risk and ledger layers
-are complete and unit-tested against the normalized snapshot schema, and the
-probe/runner use the same SDK read path so they will pick up live data as
-soon as an SDK release fixes the account layout decoding.
+### Venue note
+
+Drift Protocol was the first choice for the data source, but Drift's original
+program is paused mid-migration (to "Velocity"): its REST hosts are dead and
+the published SDK (2.163.0-beta.13) cannot decode its current
+PerpMarketAccounts on mainnet or devnet (verified on both). The desk
+therefore reads **Phoenix Perps** — a live Solana perps venue with a
+documented public REST API — instead.
 
 ### Safety
 
-Paper-only. No mainnet transactions, no real funds, no order placement, no
-deposits or withdrawals. The only on-chain writes are devnet Memo anchors
-from the devnet agent wallet in `.keys/` (gitignored, never committed).
+Paper-only. No mainnet transactions, no real funds, no order placement
+(Phoenix is read-only here — GET requests only). The only on-chain writes
+are devnet Memo anchors from the devnet agent wallet in `.keys/`
+(gitignored, never committed).
 
 ### How to run
 
 ```bash
-# Unit tests (pure signal/risk/ledger logic)
+# Unit tests (pure signal/risk logic)
 node --test tests/perps.test.mjs
 
-# Read-only Drift data probe (SOL/BTC/ETH perp snapshots)
+# Read-only Phoenix data probe (SOL/BTC/ETH snapshots)
 node apps/agent/probe-perps.mjs
 
-# One full perps cycle: snapshot → signals → risk plans → paper positions
-# → devnet anchor per plan decision. NOTE: apps/agent/perps-once.mjs is
-# NOT included in this snapshot — it is the next step once the SDK decode
-# issue above is fixed and the probe returns live snapshots.
+# One full perps cycle: fetch → snapshot → signals → risk plans → paper
+# positions → devnet anchor per plan decision (Solscan links printed)
 node apps/agent/perps-once.mjs            # single cycle
 node apps/agent/perps-once.mjs --cycles 3 # multiple cycles
 ```

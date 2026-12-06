@@ -5,8 +5,12 @@
  * against the crowd:
  *   - Funding extremes: positive funding = longs pay shorts = crowded long
  *     → short signal. Negative funding = crowded short → long signal.
- *   - Basis: mark trading at a premium to oracle confirms long crowding
- *     (short signal); discount confirms short crowding (long signal).
+ *   - Basis: mark trading at a premium to the basis reference confirms
+ *     long crowding (short signal); discount confirms short crowding
+ *     (long signal). Basis reference: on Phoenix (the current data
+ *     source) Phoenix exposes no index/oracle price, so basis_pct is
+ *     mark vs ORDERBOOK MID and snapshot.oracle_price carries that mid
+ *     — see marketdata.mjs header. The scoring logic is unchanged.
  *
  * Momentum is intentionally OMITTED: the normalized snapshot carries no
  * price-history series, so no honest momentum can be derived from the
@@ -52,7 +56,7 @@ export function scoreMarket(snap, nowMs = Date.now()) {
   }
   const basis = snap?.basis_pct;
   if (basis === null || basis === undefined || Number.isNaN(Number(basis))) {
-    vetoes.push('VETO: missing basis (mark/oracle) data');
+    vetoes.push('VETO: missing basis (mark vs basis reference) data');
   } else if (Math.abs(Number(basis)) > ABSURD_BASIS_PCT) {
     vetoes.push(`VETO: absurd basis ${f2(Number(basis))}% exceeds ±${ABSURD_BASIS_PCT}%`);
   }

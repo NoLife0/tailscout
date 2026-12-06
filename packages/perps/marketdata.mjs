@@ -1,25 +1,40 @@
 /**
- * TailScout Perps Desk — Drift market data, READ-ONLY.
+ * TailScout Perps Desk — Phoenix Perps market data, READ-ONLY.
  *
- * Data source: @drift-labs/sdk over a public Solana RPC.
- * (Drift's REST APIs are unreachable from this VM; the SDK reads the
- * on-chain Drift state accounts directly instead.)
+ * Data source: Phoenix Perps public REST API
+ * (https://perp-api.phoenix.trade), plain GET requests via fetch.
+ * No wallet, no keys, no order placement — reads only.
  *
- * ENV: defaults to Drift DEVNET (process.env.DRIFT_ENV, default
- * 'devnet'). NOTE: Drift MAINNET account decoding is currently
- * BLOCKED by the published SDK (@drift-labs/sdk 2.163.0-beta.13
- * crashes decoding current mainnet PerpMarketAccounts with a Borsh
- * error "Cannot read properties of null (reading 'property')"), so
- * devnet is the live data path. Set DRIFT_ENV=mainnet-beta to retry
- * mainnet once the SDK is fixed upstream.
+ * (History: the desk originally targeted Drift Protocol. Drift's
+ * original program is paused mid-migration to "Velocity": its REST
+ * hosts are dead and the published @drift-labs/sdk 2.163.0-beta.13
+ * cannot decode its current PerpMarketAccounts on mainnet or devnet.
+ * Phoenix is a live Solana perps venue with a documented public REST
+ * API, so the desk reads Phoenix instead. Probe evidence:
+ * ~/workspace/solana-perps-hackathon/evidence/data-probe-phoenix.txt
+ * in the hackathon workspace; field mapping summarized below.)
  *
- * SAFETY: the wallet here is a THROWAWAY generated Keypair — never
- * funded, never signs, never sends a transaction. This module only
- * calls subscribe / getPerpMarketAccount / getOraclePriceDataAndSlot
- * and the SDK's pure calculate* helpers. Order placement, user
- * initialization, deposits and withdrawals are FORBIDDEN here.
+ * Field mapping (verified live 2026-12-06):
+ *   mark_price    GET /v1/market/{symbol}/mark-price → markPrice.price
+ *                 (fallback: latest funding point's markPrice)
+ *   funding_rate  GET /v1/funding/overview → latest hourly point.
+ *                 UNIT: the payload's fundingRate equals the decimal
+ *                 fraction × 10000 (basis points); normalized here to
+ *                 a decimal fraction per hour (÷ 10000). Cross-checked
+ *                 against fundingAmountPerUnit/markPrice and against
+ *                 /v1/funding/{symbol}/rates (fundingRatePercentage/100).
+ *   open_interest GET /v1/view/exchange/markets →
+ *                 statsSnapshot.openInterestBaseLots / 10^baseLotsDecimals
+ *                 (gross base-asset units; informational only)
+ *   oracle_price  NO index/oracle price is exposed by any Phoenix
+ *                 endpoint probed. This field therefore carries the
+ *                 ORDERBOOK MID (GET /v1/view/orderbook/{symbol} → mid,
+ *                 = average of best bid/ask) and basis_pct is honestly
+ *                 "basis = mark vs book mid", NOT mark vs oracle.
+ *                 If the orderbook fetch fails, oracle_price and
+ *                 basis_pct are null and signals.mjs vetoes the market
+ *                 (missing basis) — that veto is intentional.
  */
-import { Connection, Keypair } from '@solana/web3.js';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,152 +45,145 @@ export const PERPS_STATE_DIR = join(APP_ROOT, 'data', 'state');
 mkdirSync(PERPS_SNAPSHOT_DIR, { recursive: true });
 mkdirSync(PERPS_STATE_DIR, { recursive: true });
 
-export const MAINNET_RPC = 'https://api.mainnet-beta.solana.com';
-export const DEVNET_RPC = 'https://api.devnet.solana.com';
-export const DRIFT_ENV = process.env.DRIFT_ENV || 'devnet';
-export const RPC_BY_ENV = { devnet: DEVNET_RPC, 'mainnet-beta': MAINNET_RPC };
-export const DEFAULT_MARKETS = ['SOL-PERP', 'BTC-PERP', 'ETH-PERP'];
+export const PHOENIX_BASE = 'https://perp-api.phoenix.trade';
+export const DEFAULT_MARKETS = ['SOL', 'BTC', 'ETH'];
 
-const bnToNum = (bn, precision) => (bn === null || bn === undefined ? null : Number(bn.toString()) / precision);
+const FETCH_TIMEOUT_MS = 30000;
 
-/**
- * Create a read-only Drift reader. Returns { client, sdk, connection, close }.
- * close() unsubscribes so scripts exit cleanly.
- */
-export async function createDriftReader(rpcUrl = null, env = DRIFT_ENV) {
-  const sdk = await import('@drift-labs/sdk');
-  const connection = new Connection(rpcUrl || RPC_BY_ENV[env] || DEVNET_RPC, 'confirmed');
-  // Throwaway wallet: reads only, never funded, never signs anything.
-  const throwaway = Keypair.generate();
-  const wallet = new sdk.Wallet(throwaway);
-  // Restrict the subscription to the markets we read (perp indexes
-  // 0/1/2 + spot 0): subscribing to ALL Drift markets makes the
-  // account decoder crash on unrelated market accounts. On devnet
-  // only SOL-PERP (index 0) exists in the SDK config.
-  const allPerp = env === 'devnet' ? sdk.DevnetPerpMarkets : sdk.MainnetPerpMarkets;
-  const allSpot = env === 'devnet' ? sdk.DevnetSpotMarkets : sdk.MainnetSpotMarkets;
-  const perpCfgs = allPerp.filter((c) => [0, 1, 2].includes(c.marketIndex));
-  const spotCfgs = allSpot.filter((c) => c.marketIndex === 0);
-  const sub = sdk.getMarketsAndOraclesForSubscription(env, perpCfgs, spotCfgs);
-  const client = new sdk.DriftClient({
-    connection, wallet, env,
-    perpMarketIndexes: sub.perpMarketIndexes,
-    spotMarketIndexes: sub.spotMarketIndexes,
-    oracleInfos: sub.oracleInfos,
-  });
-  await client.subscribe();
-  let closed = false;
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    try { await client.unsubscribe(); } catch { /* best effort */ }
-    try { connection._rpcWebSocket?.close?.(); } catch { /* best effort */ }
-  };
-  return { client, sdk, connection, close, env };
+async function getJson(fetchImpl, path) {
+  const res = await fetchImpl(PHOENIX_BASE + path, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`GET ${path} → HTTP ${res.status}`);
+  return res.json();
 }
 
+const round = (v, dp) => (v === null || v === undefined || Number.isNaN(v) ? null : Math.round(v * 10 ** dp) / 10 ** dp);
+
 /**
- * Normalize one Drift perp market into a TailScout snapshot record.
- * Pure given (marketAccount, oraclePriceBN, sdk constants).
+ * Normalize one Phoenix market into a TailScout snapshot record. Pure.
  *
- * funding_rate is the estimated current hourly funding fraction for
- * longs (e.g. 0.0001 = longs pay 0.01%/hr). Derived with the SDK's pure
- * calculateLongShortFundingRate; falls back to the AMM's lastFundingRate.
+ * @param {object} parts
+ * @param {string} parts.symbol        Phoenix symbol, e.g. 'SOL'
+ * @param {number|null} parts.markPrice dedicated mark-price endpoint value
+ * @param {object|null} parts.fundingPoint latest funding-overview point
+ *        { timestamp (unix s), fundingRate (string, fraction×10000),
+ *          markPrice (string), fundingAmountPerUnit (string) }
+ * @param {number|null} parts.openInterest gross OI in base-asset units
+ * @param {number|null} parts.bookMid  orderbook mid (basis reference; see header)
+ * @param {string|null} [parts.marketPubkey]
  */
-export function normalizePerpMarket(symbol, marketAccount, oraclePriceData, sdk, liveFunding = null) {
-  const amm = marketAccount.amm;
-  const PRICE = Number(sdk.PRICE_PRECISION.toString());
-  const BASE = Number(sdk.BASE_PRECISION.toString());
-  const FUNDING = Number(sdk.FUNDING_RATE_PRECISION.toString());
-
-  let markPrice = null;
-  try {
-    markPrice = bnToNum(sdk.calculatePrice(amm.baseAssetReserve, amm.quoteAssetReserve, amm.pegMultiplier), PRICE);
-  } catch { /* fall back below */ }
-  if (!(markPrice > 0)) markPrice = bnToNum(amm.lastMarkPriceTwap, PRICE);
-
-  const oraclePrice = oraclePriceData ? bnToNum(oraclePriceData.price, PRICE) : null;
-  const basisPct = markPrice > 0 && oraclePrice > 0 ? ((markPrice - oraclePrice) / oraclePrice) * 100 : null;
-
-  let fundingRate = null;
-  if (liveFunding && liveFunding.longRate !== null && liveFunding.longRate !== undefined) {
-    fundingRate = bnToNum(liveFunding.longRate, FUNDING);
+export function normalizePhoenixMarket({ symbol, markPrice, fundingPoint, openInterest, bookMid, marketPubkey = null }) {
+  let mark = typeof markPrice === 'number' && markPrice > 0 ? markPrice : null;
+  if (mark === null && fundingPoint && Number(fundingPoint.markPrice) > 0) {
+    mark = Number(fundingPoint.markPrice); // hourly fallback, slightly stale
   }
-  if (fundingRate === null) fundingRate = bnToNum(amm.lastFundingRate, FUNDING);
+
+  // fundingRate payload unit = fraction × 10000 (see header) → fraction/hr.
+  let fundingRate = null;
+  if (fundingPoint && fundingPoint.fundingRate !== null && fundingPoint.fundingRate !== undefined) {
+    const f = Number(fundingPoint.fundingRate) / 10000;
+    fundingRate = Number.isNaN(f) ? null : f;
+  }
   const fundingAnnualizedPct = fundingRate === null ? null : fundingRate * 24 * 365 * 100;
 
-  const oiLong = Math.abs(bnToNum(amm.baseAssetAmountLong, BASE) ?? 0);
-  const oiShort = Math.abs(bnToNum(amm.baseAssetAmountShort, BASE) ?? 0);
-  const openInterest = oiLong + oiShort; // gross base-asset units across both sides
+  // basis = mark vs orderbook mid (Phoenix exposes no index/oracle price).
+  const basisPct = mark > 0 && bookMid > 0 ? ((mark - bookMid) / bookMid) * 100 : null;
 
   return {
     market: symbol,
-    market_index: marketAccount.marketIndex,
-    mark_price: markPrice,
-    oracle_price: oraclePrice,
-    basis_pct: basisPct === null ? null : Math.round(basisPct * 10000) / 10000,
+    market_pubkey: marketPubkey,
+    mark_price: mark,
+    oracle_price: bookMid ?? null, // orderbook mid — basis reference, NOT an oracle price (see header)
+    basis_pct: round(basisPct, 4),
+    basis_reference: 'orderbook_mid',
     funding_rate: fundingRate,
-    funding_rate_annualized_pct: fundingAnnualizedPct === null ? null : Math.round(fundingAnnualizedPct * 100) / 100,
-    funding_rate_last: bnToNum(amm.lastFundingRate, FUNDING),
-    funding_rate_long_last: bnToNum(amm.lastFundingRateLong, FUNDING),
-    funding_rate_short_last: bnToNum(amm.lastFundingRateShort, FUNDING),
-    cumulative_funding_rate_long: bnToNum(amm.cumulativeFundingRateLong, FUNDING),
-    cumulative_funding_rate_short: bnToNum(amm.cumulativeFundingRateShort, FUNDING),
-    open_interest: Math.round(openInterest * 10000) / 10000,
-    open_interest_long: Math.round(oiLong * 10000) / 10000,
-    open_interest_short: Math.round(oiShort * 10000) / 10000,
+    funding_rate_annualized_pct: round(fundingAnnualizedPct, 2),
+    funding_point_ts: fundingPoint ? new Date(Number(fundingPoint.timestamp) * 1000).toISOString() : null,
+    open_interest: openInterest === null || openInterest === undefined ? null : round(openInterest, 4),
     ts: new Date().toISOString(),
   };
 }
 
 /**
- * Fetch normalized snapshots for the given perp symbols (default
- * SOL/BTC/ETH). Persists a timestamped snapshot JSON under data/ like
- * the spot radar does, and updates data/state/latest-perps-snapshot.json.
+ * Fetch normalized snapshots for the given symbols (default SOL/BTC/ETH,
+ * active crypto markets only). Persists a timestamped snapshot JSON under
+ * data/perps-snapshots/ and updates data/state/latest-perps-snapshot.json.
  * Per-market failures are recorded in `errors` and do not abort the rest.
  */
-export async function fetchPerpSnapshots({ symbols = DEFAULT_MARKETS, reader = null } = {}) {
-  const own = reader || (await createDriftReader());
-  const { client, sdk } = own;
+export async function fetchPerpSnapshots({ symbols = DEFAULT_MARKETS, fetchImpl = fetch } = {}) {
   const snapshots = [];
   const errors = [];
+
+  // Shared payloads: markets list (status, OI, pubkey) + funding overview.
+  let marketsBySymbol = new Map();
   try {
-    const env = own.env || DRIFT_ENV;
-    const allPerp = env === 'devnet' ? sdk.DevnetPerpMarkets : sdk.MainnetPerpMarkets;
-    const configs = allPerp.filter((c) => symbols.includes(c.symbol));
-    for (const sym of symbols) {
-      if (!configs.some((c) => c.symbol === sym)) errors.push({ market: sym, error: `market not available on Drift ${env}` });
-    }
-    for (const cfg of configs) {
-      try {
-        const acct = client.getPerpMarketAccount(cfg.marketIndex);
-        if (!acct) throw new Error(`no perp market account for ${cfg.symbol} (index ${cfg.marketIndex})`);
-        const oracle = client.getOraclePriceDataAndSlot(acct.amm.oracle, acct.amm.oracleSource)?.data || null;
-        let liveFunding = null;
-        try {
-          const mmOracle = client.getMMOracleDataForPerpMarket ? client.getMMOracleDataForPerpMarket(cfg.marketIndex) : null;
-          const [longRate, shortRate] = sdk.calculateLongShortFundingRate(acct, mmOracle || undefined, oracle || undefined);
-          liveFunding = { longRate, shortRate };
-        } catch { liveFunding = null; }
-        snapshots.push(normalizePerpMarket(cfg.symbol, acct, oracle, sdk, liveFunding));
-      } catch (err) {
-        errors.push({ market: cfg.symbol, error: String(err.message || err).slice(0, 300) });
-      }
-    }
-    const ts = new Date().toISOString();
-    const doc = {
-      snapshot_id: 'perp-' + ts.replace(/[:.]/g, '-'),
-      ts,
-      source: `Drift Protocol via @drift-labs/sdk (Solana ${env} RPC, read-only)`,
-      market_count: snapshots.length,
-      markets: snapshots,
-      errors,
-    };
-    const file = join(PERPS_SNAPSHOT_DIR, `snapshot-${doc.snapshot_id}.json`);
-    writeFileSync(file, JSON.stringify(doc, null, 2));
-    writeFileSync(join(PERPS_STATE_DIR, 'latest-perps-snapshot.json'), JSON.stringify(doc, null, 2));
-    return { snapshots, errors, file, snapshot_id: doc.snapshot_id };
-  } finally {
-    if (!reader) await own.close();
+    const markets = await getJson(fetchImpl, '/v1/view/exchange/markets');
+    marketsBySymbol = new Map((markets || []).map((m) => [m.symbol, m]));
+  } catch (err) {
+    errors.push({ market: '*', error: `markets list: ${String(err.message || err).slice(0, 200)}` });
   }
+  let fundingBySymbol = new Map();
+  try {
+    const overview = await getJson(fetchImpl, '/v1/funding/overview');
+    for (const s of overview?.series || []) {
+      const pts = s.points || [];
+      if (pts.length) fundingBySymbol.set(s.symbol, pts[pts.length - 1]);
+    }
+  } catch (err) {
+    errors.push({ market: '*', error: `funding overview: ${String(err.message || err).slice(0, 200)}` });
+  }
+
+  for (const symbol of symbols) {
+    try {
+      const mkt = marketsBySymbol.get(symbol);
+      if (mkt) {
+        if (mkt.marketStatus !== 'active') throw new Error(`market ${symbol} status is ${mkt.marketStatus}, not active`);
+        if (mkt.metadata?.assetClass && mkt.metadata.assetClass !== 'crypto') {
+          throw new Error(`market ${symbol} assetClass is ${mkt.metadata.assetClass}, not crypto — skipped`);
+        }
+      }
+      let markPrice = null;
+      try {
+        const mp = await getJson(fetchImpl, `/v1/market/${symbol}/mark-price`);
+        markPrice = Number(mp?.markPrice?.price) || null;
+      } catch { markPrice = null; } // funding-point markPrice is the fallback
+      let bookMid = null;
+      try {
+        const book = await getJson(fetchImpl, `/v1/view/orderbook/${symbol}`);
+        bookMid = Number(book?.mid) || null;
+        if (bookMid === null) {
+          const bid = book?.bids?.[0]?.[0];
+          const ask = book?.asks?.[0]?.[0];
+          if (bid > 0 && ask > 0) bookMid = (Number(bid) + Number(ask)) / 2;
+        }
+      } catch { bookMid = null; } // basis stays null → signals veto (intentional)
+      let openInterest = null;
+      if (mkt?.statsSnapshot?.openInterestBaseLots !== undefined && mkt?.baseLotsDecimals !== undefined) {
+        openInterest = Number(mkt.statsSnapshot.openInterestBaseLots) / 10 ** Number(mkt.baseLotsDecimals);
+      }
+      snapshots.push(normalizePhoenixMarket({
+        symbol,
+        markPrice,
+        fundingPoint: fundingBySymbol.get(symbol) || null,
+        openInterest,
+        bookMid,
+        marketPubkey: mkt?.marketPubkey || null,
+      }));
+    } catch (err) {
+      errors.push({ market: symbol, error: String(err.message || err).slice(0, 300) });
+    }
+  }
+
+  const ts = new Date().toISOString();
+  const doc = {
+    snapshot_id: 'perp-' + ts.replace(/[:.]/g, '-'),
+    ts,
+    source: 'Phoenix Perps REST API (https://perp-api.phoenix.trade, read-only GET)',
+    market_count: snapshots.length,
+    markets: snapshots,
+    errors,
+  };
+  const file = join(PERPS_SNAPSHOT_DIR, `snapshot-${doc.snapshot_id}.json`);
+  writeFileSync(file, JSON.stringify(doc, null, 2));
+  writeFileSync(join(PERPS_STATE_DIR, 'latest-perps-snapshot.json'), JSON.stringify(doc, null, 2));
+  return { snapshots, errors, file, snapshot_id: doc.snapshot_id };
 }
